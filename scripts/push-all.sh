@@ -5,13 +5,15 @@
 #
 #   regular:  PRIMARY_REGULAR    primary account's main repo     author: primary (as committed)
 #             SECONDARY_REGULAR  secondary account's main repo   author: secondary (rewritten copy)
-#   (this project has no backup repos)
+#   backup:   PRIMARY_BACKUP     primary account's backup repo   author: primary (as committed)
+#             SECONDARY_BACKUP   secondary account's backup repo author: secondary (rewritten copy)
 #
 # The secondary copy changes only name/email (dates and messages kept), so the rewrite gives the
 # same result every run and later pushes are plain fast-forwards.
 #
-# Usage:  scripts/push-all.sh           both repos (Kaydenwong16 + kenwongr1)
-#         scripts/push-all.sh all       same thing
+# Usage:  scripts/push-all.sh           the two main repos (default)
+#         scripts/push-all.sh backup    the two backup repos
+#         scripts/push-all.sh all       all four
 #         add --force only after a history rewrite (first push to an existing repo)
 set -euo pipefail
 
@@ -22,21 +24,26 @@ SECONDARY_USER=kenwongr1           # gh login of the secondary account
 SECONDARY_EMAIL=kenwongr1@users.noreply.github.com
 # git remote names
 PRIMARY_REGULAR=origin
+PRIMARY_BACKUP=backup
 SECONDARY_REGULAR=kenwongr1-origin
+SECONDARY_BACKUP=kenwongr1-backup
 # ---------------------------------------------------------------------------
 
 TARGET=regular
 FORCE=""
 for arg in "$@"; do
   case "$arg" in
-    regular|all) TARGET=regular ;;
-    backup) echo "This project has no backup repos." >&2; exit 2 ;;
+    regular|backup|all) TARGET=$arg ;;
     --force) FORCE="--force" ;;
-    *) echo "Unknown argument: $arg (use regular, all, --force)" >&2; exit 2 ;;
+    *) echo "Unknown argument: $arg (use regular, backup, all, --force)" >&2; exit 2 ;;
   esac
 done
 
-P_REMOTES=("$PRIMARY_REGULAR"); S_REMOTES=("$SECONDARY_REGULAR")
+case "$TARGET" in
+  regular) P_REMOTES=("$PRIMARY_REGULAR");                   S_REMOTES=("$SECONDARY_REGULAR") ;;
+  backup)  P_REMOTES=("$PRIMARY_BACKUP");                    S_REMOTES=("$SECONDARY_BACKUP") ;;
+  all)     P_REMOTES=("$PRIMARY_REGULAR" "$PRIMARY_BACKUP"); S_REMOTES=("$SECONDARY_REGULAR" "$SECONDARY_BACKUP") ;;
+esac
 
 cd "$(git rev-parse --show-toplevel)"
 ROOT=$PWD
