@@ -24,6 +24,17 @@ async function call(payload) {
   }
 }
 
+/** Bilingual "too many tries" message for a 429 lockout result, or null
+ * if the result isn't a lockout. */
+export function lockoutMessage(result, t) {
+  if (!result || result.error !== "too-many-attempts") return null;
+  const mins = Math.max(1, Math.ceil(((result.data && result.data.retryAfterSeconds) || 900) / 60));
+  return t({
+    en: `Too many wrong tries. Please wait ${mins} minute${mins === 1 ? "" : "s"} and try again.`,
+    zh: `密码错误次数太多。请等待${mins}分钟后再试。`,
+  });
+}
+
 /**
  * Creates the account on first use, or logs in (verifying the password) on
  * every return visit — the server decides which happened.
