@@ -5,7 +5,7 @@ import { TOTAL_LESSONS } from "../data/curriculum.js";
 import { TOTAL_DAYS } from "../data/weeks.js";
 import { BADGES } from "../data/badges.js";
 import { overallCompletionPct } from "../utils/progress.js";
-import { fetchClassProgress, fetchLoginLog } from "../utils/account.js";
+import { fetchClassProgress, fetchLoginLog, lockoutMessage } from "../utils/account.js";
 
 const TEACHER_SESSION_KEY = "abk_teacher_pw";
 const LOGIN_LOG_PAGE_SIZE = 8;
@@ -37,14 +37,15 @@ function ClassProgress({ t }) {
     if (!progressResult.ok) {
       setUnlocked(false);
       setError(
-        progressResult.error === "wrong-teacher-password"
+        lockoutMessage(progressResult, t) ||
+        (progressResult.error === "wrong-teacher-password"
           ? t({ en: "Wrong teacher passcode.", zh: "教师密码错误。" })
           : progressResult.error === "teacher-not-configured"
           ? t({
               en: "Teacher view isn't set up yet — add a TEACHER_PASSWORD environment variable in Vercel.",
               zh: "教师视图尚未设置——请在Vercel中添加TEACHER_PASSWORD环境变量。",
             })
-          : t({ en: "Couldn't reach the server. Try again in a moment.", zh: "无法连接服务器，请稍后再试。" })
+          : t({ en: "Couldn't reach the server. Try again in a moment.", zh: "无法连接服务器，请稍后再试。" }))
       );
       return;
     }

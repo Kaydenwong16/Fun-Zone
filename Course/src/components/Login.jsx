@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useLanguage } from "../context/LanguageContext.jsx";
 import { useProgress } from "../context/ProgressContext.jsx";
-import { authAccount } from "../utils/account.js";
+import { authAccount, lockoutMessage } from "../utils/account.js";
 import { getProgress, saveSession, markDeviceKnown } from "../utils/storage.js";
 
 const MIN_PASSWORD_LEN = 4;
@@ -33,9 +33,10 @@ export default function Login({ onFinish, onNewStudent }) {
 
     if (!result.ok) {
       setAuthError(
-        result.error === "wrong-password"
+        lockoutMessage(result, t) ||
+        (result.error === "wrong-password"
           ? t({ en: "That password doesn't match this name. Try again.", zh: "密码与这个名字不匹配。请重试。" })
-          : t({ en: "Couldn't reach the server. Try again in a moment.", zh: "无法连接服务器，请稍后再试。" })
+          : t({ en: "Couldn't reach the server. Try again in a moment.", zh: "无法连接服务器，请稍后再试。" }))
       );
       return;
     }

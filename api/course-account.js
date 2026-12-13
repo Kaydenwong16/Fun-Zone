@@ -22,6 +22,22 @@ const MAX_LOGIN_LOG_ENTRIES = 1000;
 const MIN_PASSWORD_LEN = 4;
 const MAX_NAME_LEN = 24;
 
+// Lockout after repeated wrong passwords. Failures are counted per name
+// *and* network (IP), so a classmate elsewhere can't lock a student out,
+// and each wrong try restarts the 15-minute window. The teacher limit is
+// higher because the teacher page checks the passcode twice per attempt
+// (class list + login log are fetched together).
+const FAIL_KEY_PREFIX = 'loginFail:';
+const MAX_STUDENT_FAILURES = 5;
+const MAX_TEACHER_FAILURES = 10;
+const LOCKOUT_SECONDS = 15 * 60;
+
+// scrypt: a deliberately slow, memory-hard password hash (built into Node).
+// Records made before this have hashAlgo unset and use the old salted
+// SHA-256; they are re-hashed with scrypt on the next correct login.
+const SCRYPT_KEYLEN = 64;
+const SCRYPT_OPTIONS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+
 const CREDENTIAL_CANDIDATES = [
   ['UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN'],
   ['KV_REST_API_URL', 'KV_REST_API_TOKEN']
@@ -66,8 +82,116 @@ async function upstashPipeline(url, token, commands) {
   return data.map((d) => d.result);
 }
 
-function hashPassword(password, salt) {
+function legacyHashPassword(password, salt) {
   return crypto.createHash('sha256').update(`${salt}:${password}`).digest('hex');
+}
+
+function scryptHash(password, salt) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, SCRYPT_KEYLEN, SCRYPT_OPTIONS, (err, key) =>
+      err ? reject(err) : resolve(key.toString('hex'))
+    );
+  });
+}
+
+// Sets a fresh salt + scrypt hash on the record (mutates it).
+async function setPassword(record, password) {
+  record.salt = crypto.randomBytes(16).toString('hex');
+  record.passwordHash = await scryptHash(password, record.salt);
+  record.hashAlgo = 'scrypt';
+}
+
+// Returns { ok, upgraded }: upgraded = an old SHA-256 record that matched
+// and was re-hashed with scrypt, so the caller must save the record.
+async function verifyPassword(record, password) {
+  if (record.hashAlgo === 'scrypt') {
+    const hash = await scryptHash(password, record.salt);
+    return { ok: timingSafeStringEqual(hash, record.passwordHash), upgraded: false };
+  }
+  const ok = timingSafeStringEqual(legacyHashPassword(password, record.salt), record.passwordHash);
+  if (!ok) return { ok: false, upgraded: false };
+  await setPassword(record, password);
+  return { ok: true, upgraded: true };
+}
+
+// The visitor's IP as Vercel reports it (it sets x-forwarded-for itself).
+function clientIp(req) {
+  const xff = String((req.headers && req.headers['x-forwarded-for']) || '');
+  return (
+    xff.split(',')[0].trim() ||
+    String((req.headers && req.headers['x-real-ip']) || '').trim() ||
+    (req.socket && req.socket.remoteAddress) ||
+    'unknown'
+  );
+}
+
+// Seconds left on a lockout, or 0 if this key may try again.
+async function lockedFor(url, token, failKey, maxFailures) {
+  const [count, ttl] = await upstashPipeline(url, token, [
+    ['GET', failKey],
+    ['TTL', failKey]
+  ]);
+  if (Number(count) >= maxFailures) return ttl > 0 ? ttl : LOCKOUT_SECONDS;
+  return 0;
+}
+
+async function recordFailure(url, token, failKey) {
+  await upstashPipeline(url, token, [
+    ['INCR', failKey],
+    ['EXPIRE', failKey, LOCKOUT_SECONDS]
+  ]);
+}
+
+async function clearFailures(url, token, failKey) {
+  await upstash(url, token, ['DEL', failKey]);
+}
+
+function sendLocked(res, seconds) {
+  res.setHeader('Retry-After', String(seconds));
+  res.status(429).json({ error: 'too-many-attempts', retryAfterSeconds: seconds });
+}
+
+// Checks the teacher passcode with lockout. Sends the error response and
+// returns false if the request may not continue.
+async function checkTeacher(url, token, req, res, body) {
+  const teacherPassword = process.env.TEACHER_PASSWORD;
+  if (!teacherPassword) {
+    res.status(500).json({ error: 'teacher-not-configured' });
+    return false;
+  }
+  const failKey = `${FAIL_KEY_PREFIX}teacher:${clientIp(req)}`;
+  const wait = await lockedFor(url, token, failKey, MAX_TEACHER_FAILURES);
+  if (wait) {
+    sendLocked(res, wait);
+    return false;
+  }
+  if (!timingSafeStringEqual(String(body.teacherPassword || ''), teacherPassword)) {
+    await recordFailure(url, token, failKey);
+    res.status(401).json({ error: 'wrong-teacher-password' });
+    return false;
+  }
+  await clearFailures(url, token, failKey);
+  return true;
+}
+
+// Checks a student's password with lockout. Sends the error response and
+// returns false if the request may not continue. On success, an old-style
+// hash has already been upgraded in `record` (caller saves the record).
+async function checkStudent(url, token, req, res, name, record, password) {
+  const failKey = `${FAIL_KEY_PREFIX}student:${name.toLowerCase()}:${clientIp(req)}`;
+  const wait = await lockedFor(url, token, failKey, MAX_STUDENT_FAILURES);
+  if (wait) {
+    sendLocked(res, wait);
+    return { ok: false };
+  }
+  const result = await verifyPassword(record, password);
+  if (!result.ok) {
+    await recordFailure(url, token, failKey);
+    res.status(401).json({ error: 'wrong-password' });
+    return { ok: false };
+  }
+  await clearFailures(url, token, failKey);
+  return { ok: true, upgraded: result.upgraded };
 }
 
 function accountKey(name) {
@@ -151,15 +275,7 @@ module.exports = async (req, res) => {
 
   try {
     if (action === 'teacherList') {
-      const teacherPassword = process.env.TEACHER_PASSWORD;
-      if (!teacherPassword) {
-        res.status(500).json({ error: 'teacher-not-configured' });
-        return;
-      }
-      if (!timingSafeStringEqual(String(body.teacherPassword || ''), teacherPassword)) {
-        res.status(401).json({ error: 'wrong-teacher-password' });
-        return;
-      }
+      if (!(await checkTeacher(url, token, req, res, body))) return;
       const names = (await upstash(url, token, ['SMEMBERS', INDEX_KEY])) || [];
       const raws = await upstashPipeline(url, token, names.map((n) => ['GET', KEY_PREFIX + n]));
       const students = raws
@@ -177,15 +293,7 @@ module.exports = async (req, res) => {
     }
 
     if (action === 'teacherLoginLog') {
-      const teacherPassword = process.env.TEACHER_PASSWORD;
-      if (!teacherPassword) {
-        res.status(500).json({ error: 'teacher-not-configured' });
-        return;
-      }
-      if (!timingSafeStringEqual(String(body.teacherPassword || ''), teacherPassword)) {
-        res.status(401).json({ error: 'wrong-teacher-password' });
-        return;
-      }
+      if (!(await checkTeacher(url, token, req, res, body))) return;
       // Paginated (default page size 8, matching the "More" button in the
       // teacher view) rather than returning everything at once.
       const limit = Math.min(100, Math.max(1, Number(body.limit) || 8));
@@ -263,16 +371,14 @@ module.exports = async (req, res) => {
         // New account — name is free (case-insensitively), claim it now.
         // Each student's record lives at its own key, so progress is never
         // shared or merged across names.
-        const salt = crypto.randomBytes(16).toString('hex');
         const record = {
           displayName: name,
-          salt,
-          passwordHash: hashPassword(password, salt),
           profile: body.profile || null,
           progress: body.progress || null,
           createdAt: now,
           updatedAt: now
         };
+        await setPassword(record, password);
         await upstash(url, token, ['SET', key, JSON.stringify(record)]);
         await upstash(url, token, ['SADD', INDEX_KEY, name.toLowerCase()]);
         const sessionId = await startSession(url, token, record.displayName, true);
@@ -281,10 +387,9 @@ module.exports = async (req, res) => {
       }
 
       const record = JSON.parse(raw);
-      if (hashPassword(password, record.salt) !== record.passwordHash) {
-        res.status(401).json({ error: 'wrong-password' });
-        return;
-      }
+      const check = await checkStudent(url, token, req, res, name, record, password);
+      if (!check.ok) return;
+      if (check.upgraded) await upstash(url, token, ['SET', key, JSON.stringify(record)]);
       const sessionId = await startSession(url, token, record.displayName, false);
       res.status(200).json({
         success: true,
@@ -312,10 +417,7 @@ module.exports = async (req, res) => {
         return;
       }
       const record = JSON.parse(raw);
-      if (hashPassword(password, record.salt) !== record.passwordHash) {
-        res.status(401).json({ error: 'wrong-password' });
-        return;
-      }
+      if (!(await checkStudent(url, token, req, res, name, record, password)).ok) return;
       record.profile = body.profile || record.profile;
       record.progress = body.progress || record.progress;
       record.updatedAt = new Date().toISOString();
@@ -339,10 +441,7 @@ module.exports = async (req, res) => {
         return;
       }
       const record = JSON.parse(raw);
-      if (hashPassword(password, record.salt) !== record.passwordHash) {
-        res.status(401).json({ error: 'wrong-password' });
-        return;
-      }
+      if (!(await checkStudent(url, token, req, res, name, record, password)).ok) return;
       await upstash(url, token, ['DEL', key]);
       await upstash(url, token, ['SREM', INDEX_KEY, name.toLowerCase()]);
       res.status(200).json({ success: true });

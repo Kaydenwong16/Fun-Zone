@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useLanguage, UI_STRINGS } from "../context/LanguageContext.jsx";
 import { useProgress } from "../context/ProgressContext.jsx";
 import { speechSupported, recognitionSupported } from "../utils/speech.js";
-import { authAccount, endSession } from "../utils/account.js";
+import { authAccount, endSession, lockoutMessage } from "../utils/account.js";
 import { getSession, saveSession, logoutDevice, markDeviceKnown } from "../utils/storage.js";
 
 const MIN_PASSWORD_LEN = 4;
@@ -67,12 +67,13 @@ export default function SettingsPanel({ onClose }) {
     setLinkBusy(false);
     if (!result.ok) {
       setLinkError(
-        result.error === "wrong-password"
+        lockoutMessage(result, t) ||
+        (result.error === "wrong-password"
           ? t({
               en: "That name already has a different password. Try that password, or change your name above first.",
               zh: "这个名字已经用了另一个密码。请尝试那个密码，或先在上面修改你的名字。",
             })
-          : t({ en: "Couldn't reach the server. Try again in a moment.", zh: "无法连接服务器，请稍后再试。" })
+          : t({ en: "Couldn't reach the server. Try again in a moment.", zh: "无法连接服务器，请稍后再试。" }))
       );
       return;
     }
